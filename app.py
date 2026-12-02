@@ -19,12 +19,14 @@ from src.analysis import (
 from src.exportacion import crear_paquete
 from src import visualizacion as _visualizacion
 from src.cvrp_experimentos import crear_circulos_empalmes
+from src.geografia_ui import configurar_geografia
+from src.geografia import distancias_km
+from src.notas_laboratorio import (CAFE, DEPARTAMENTO, DEPARTAMENTO_NOTA, siguiente_pulsacion)
 
 st.set_page_config(page_title="Riesgos urbanos|K-Means y CVRP", page_icon="🗺️", layout="wide")
 st.title("Riesgos urbanos|K-Means y CVRP")
 st.markdown("**Daniel A. Aguirre Ibarra**  \nDoctorado en Logística y Dirección de la Cadena de Suministro  \nUPAEP")
-st.info("Las zonas representan agrupamientos geométricos, NO probabilidades ni niveles comprobados de peligro. "
-        "Los puntos del ejemplo son simulados; sustituye el archivo para investigar datos reales.")
+st.caption("Las zonas representan concentraciones geométricas, no probabilidades de riesgo.")
 
 # Verificación temprana del módulo de mapa: impide el TypeError de parámetros
 # si GitHub/Streamlit mezclaron versiones de app.py y src/visualizacion.py.
@@ -43,7 +45,7 @@ except (AttributeError, TypeError, ValueError):
 _missing_map = sorted(_REQUIRED_MAP_ARGS - _map_args)
 if _map_version != _MAP_VERSION_EXPECTED or _missing_map:
     st.error('Los archivos de la aplicación y del mapa pertenecen a versiones diferentes. '
-             'Reemplaza app.py y toda la carpeta src/ con los del mismo ZIP v1.3.5.')
+             'Reemplaza app.py y toda la carpeta src/ con los del mismo ZIP v1.4.1.')
     st.code('Versión de mapa instalada: ' + str(_map_version or 'anterior o sin etiqueta')
             + '\nParámetros faltantes: ' + str(_missing_map or 'ninguno'), language='text')
     st.stop()
@@ -53,25 +55,24 @@ PATH_EJEMPLO = Path(__file__).resolve().parent / "data" / "riesgos_ejemplo_irapu
 base_bytes = PATH_EJEMPLO.read_bytes()
 
 with st.expander("📄 Formato del Excel y archivo de ejemplo", expanded=False):
-    st.write("Se lee **la primera hoja** y los encabezados deben llamarse exactamente "
-             "`latitud`, `longitud`, `tipo_riesgo` (sin importar mayúsculas ni acentos). "
-             "Puedes agregar nuevos riesgos escribiendo otro nombre en la columna C.")
+    st.write("Primera hoja: `latitud`, `longitud`, `tipo_riesgo`. "
+             "Se pueden añadir otros tipos de riesgo.")
     st.dataframe(pd.DataFrame([
         {"latitud": 20.692563, "longitud": -101.330562, "tipo_riesgo": "Accidentes"},
         {"latitud": 20.682141, "longitud": -101.360585, "tipo_riesgo": "Inseguridad"},
         {"latitud": 20.691210, "longitud": -101.365100, "tipo_riesgo": "Inundaciones"},
     ]), hide_index=True, use_container_width=True)
     st.download_button("Descargar ejemplo de Irapuato (150 puntos simulados)",
-                       data=base_bytes, file_name="riesgos_ejemplo_irapuato.xlsx",
+                       data=base_bytes, file_name="riskzones_riesgos_demo.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
-file = st.file_uploader("Carga un Excel con todos los riesgos", type=["xlsx"],
+file = st.file_uploader("Registros de riesgo (Excel)", type=["xlsx"],
                         help="Una hoja con columnas: latitud, longitud, tipo_riesgo")
 contenido = file.getvalue() if file is not None else base_bytes
 if file is None:
-    st.caption("Modo demostración: se utiliza el Excel incluido en el repositorio (100 accidentes + 50 incidentes de inseguridad simulados).")
+    st.caption("Demostración · Irapuato · 150 incidentes simulados (100 accidentes, 50 de inseguridad).")
 else:
-    st.success(f"Archivo cargado: {file.name} — SHA-256: {hashlib.sha256(contenido).hexdigest()[:16]}…")
+    st.caption(f"SHA-256: {hashlib.sha256(contenido).hexdigest()[:16]}…")
 
 try:
     original, calidad = leer_excel(contenido)
@@ -79,22 +80,14 @@ except DatosError as exc:
     st.error(str(exc))
     st.stop()
 
-st.sidebar.header("Configuración geográfica")
-# Área de estudio fija: siempre se aplica el filtro por radio urbano.
-modo = "Radio urbano"
-st.sidebar.markdown("**Área de estudio: Radio urbano**")
-st.sidebar.caption("El radio urbano es un filtro de análisis; no equivale al límite municipal.")
-limite = None
-kwargs = {
-    "centro_lat": st.sidebar.number_input("Centro · latitud", value=20.6838673, format="%.7f"),
-    "centro_lon": st.sidebar.number_input("Centro · longitud", value=-101.3526233, format="%.7f"),
-    "radio_km": st.sidebar.slider("Radio de análisis (km)", 1.0, 40.0, 6.0, step=0.5),
-}
-
 try:
+    modo, kwargs, limite, centro_estudio, meta_geo, contexto_geo, demo_clientes = configurar_geografia(
+        original, demo=file is None, hash_datos=hashlib.sha256(contenido).hexdigest())
     filtrados, fuera = filtrar_area(original, modo, **kwargs)
     puntos_m, epsg, to_m, to_geo = proyeccion(filtrados)
-except DatosError as exc:
+    if float(distancias_km(filtrados, centro_estudio).max()) > 100:
+        st.warning("El territorio supera la escala urbana local recomendada. Revisa la proyección y divide el estudio si es necesario.")
+except (DatosError, ValueError) as exc:
     st.error(str(exc))
     st.stop()
 
@@ -126,13 +119,10 @@ area_minima = st.sidebar.number_input("Área mínima de empalme (m²)", min_valu
                                       value=100, step=100)
 # Método único de construcción de empalmes: envolventes convexas.
 forma_empalmes = "Envolventes convexas"
-st.sidebar.markdown("**Geometría para generar empalmes: Envolventes convexas**")
 
 config_k = {}
 siluetas = {}
 with st.sidebar.expander("K-Means por cada tipo de riesgo", expanded=True):
-    st.caption("El K inicial se sugiere mediante silueta, cuando es calculable. "
-               "Puedes modificarlo manualmente para análisis de sensibilidad.")
     for riesgo, grupo in puntos_m.groupby("tipo_riesgo", sort=True):
         xy = grupo[["x_m", "y_m"]].to_numpy()
         n_unicos = len(pd.DataFrame(xy).drop_duplicates())
@@ -140,10 +130,10 @@ with st.sidebar.expander("K-Means por cada tipo de riesgo", expanded=True):
         siluetas[riesgo] = scores
         max_k = min(25, n_unicos)
         config_k[riesgo] = st.slider(f"{riesgo} · K (n={len(grupo)}, únicos={n_unicos})",
-                                    min_value=1, max_value=max_k, value=min(k_auto, max_k),
-                                    step=1, key=f"k_{riesgo}")
+                                    min_value=1, max_value=max(2, max_k), value=min(k_auto, max_k),
+                                    step=1, disabled=max_k==1, key=f"k_{contexto_geo}_{riesgo}_{max_k}")
         if scores:
-            st.caption(f"K sugerido: {k_auto}; silueta = {scores[k_auto]:.3f} (criterio geométrico).")
+            st.caption(f"K sugerido: {k_auto} · Silueta: {scores[k_auto]:.3f}")
         else:
             st.caption("Pocos puntos distintos; K=1 sugerido.")
 
@@ -172,24 +162,18 @@ if len(zonas) < len(zonas_todas):
     st.warning(f"Se omitieron {len(zonas_todas)-len(zonas)} zonas de los empalmes por el mínimo de incidentes; "
                "los puntos originales se conservan en el mapa y en la exportación.")
 
-st.caption("Los empalmes representan coincidencias geométricas sin doble conteo; "
-           f"proceden de: {forma_empalmes}. Los círculos se calculan a partir de cada empalme, "
-           "usando su centroide y la distancia máxima a sus vértices, y son la geometría "
-           "empleada para la penalización del CVRP (modo A, alcance predeterminado).")
 map_tab, data_tab, meth_tab = st.tabs(["🗺️ Mapa interactivo", "📊 Tablas", "🔬 Metodología"]) 
 with map_tab:
     vis_puntos = st.checkbox("Mostrar puntos", True)
     vis_hulls = st.checkbox("Incluir envolventes convexas", False)
     vis_overlap = st.checkbox("Mostrar empalmes irregulares", True)
-    vis_circles = st.checkbox("Mostrar CÍRCULOS de conflicto generados por empalmes", True)
-    vis_centers = st.checkbox("Mostrar centroides y radios de círculos de conflicto", True)
+    vis_circles = st.checkbox("Mostrar círculos de conflicto", True)
+    vis_centers = st.checkbox("Mostrar centroides y radios", True)
     if not circulos_conflicto:
         st.warning("No existen empalmes con los parámetros actuales, por lo que no hay círculos "
                    "de conflicto derivados de empalmes. Ajusta K, filtros o el área mínima de empalme.")
     else:
-        st.info(f"Se generaron {len(circulos_conflicto)} círculos a partir de {len(empalmes)} "
-                "empalmes. En el mapa se distinguen por su **contorno azul discontinuo**; "
-                "los polígonos de empalme se muestran en magenta.")
+        st.caption("Círculos: azul discontinuo · Empalmes: magenta.")
     if len(puntos_m) > 3000:
         st.info("Para mantener fluido el mapa se visualiza una muestra reproducible de 3 000 puntos. "
                 "La exportación incluye todos los registros.")
@@ -209,9 +193,7 @@ with map_tab:
                  'del módulo ya se comprobaron: consulta Manage app → Logs para '
                  'identificar la última llamada interna que falló.')
         st.stop()
-    st.caption("Mapa de calles: © OpenStreetMap contributors. No requiere API key. "
-               "Amplía con + para distinguir avenidas, calles e intersecciones. "
-               "Las teselas del mapa necesitan Internet; el análisis y las exportaciones no.")
+    st.caption("© OpenStreetMap contributors · Las teselas requieren Internet.")
 with data_tab:
     vc = puntos_m.tipo_riesgo.value_counts().rename_axis("tipo_riesgo").reset_index(name="incidentes")
     st.bar_chart(vc, x="tipo_riesgo", y="incidentes", use_container_width=True)
@@ -219,7 +201,7 @@ with data_tab:
     tabla_zonas = tabla_geometria(zonas_todas, to_geo)
     tabla_zonas["retenida"] = tabla_zonas["id_zona"].isin(selected_ids)
     st.dataframe(tabla_zonas, hide_index=True, use_container_width=True)
-    st.markdown("**Círculos de conflicto derivados de los empalmes (centroide y radio)**")
+    st.markdown("**Círculos de conflicto**")
     if circulos_conflicto:
         st.dataframe(tabla_geometria(circulos_conflicto, to_geo), hide_index=True,
                      use_container_width=True)
@@ -236,7 +218,7 @@ with meth_tab:
 **Procedimiento reproducible**
 
 1. Leer un Excel con tres columnas: `latitud`, `longitud`, `tipo_riesgo`. Validar y conservar la fila de origen.
-2. Filtrar los registros con el radio urbano configurado. Este radio **no equivale** al límite del municipio.
+2. Seleccionar el área mediante un radio urbano o un polígono GeoJSON suministrado por el usuario. El radio **no equivale** al límite del municipio.
 3. Transformar las coordenadas WGS84 a UTM local para operar con metros.
 4. Agrupar **cada riesgo por separado** con K-Means (semilla aleatoria 42). Sugerir `K` con el índice de silueta si hay suficientes puntos y permitir ajuste manual.
 5. Calcular para cada grupo un centroide y la máxima distancia de sus incidentes al centroide; el radio circular es el máximo entre esa distancia y el radio mínimo establecido. Generar adicionalmente una envolvente convexa con buffer.
@@ -249,10 +231,25 @@ with meth_tab:
     st.json({"modo_area": modo, "epsg_calculos": epsg, "K_por_riesgo": config_k,
              "radio_minimo_m": radio_min, "umbral_eventos": int(min_puntos),
              "area_minima_empalme_m2": int(area_minima)})
+    with st.expander("Notas del laboratorio", expanded=False):
+        c_nota, c_simbolo = st.columns([5, 1])
+        with c_nota:
+            if st.button("¿Y la ruta perfecta?", key="easter_egg_ruta"):
+                st.toast(CAFE, icon="☕")
+        with c_simbolo:
+            if st.button("∑", key="easter_egg_sigma"):
+                total, mensaje, _ = siguiente_pulsacion(st.session_state.get("rz_nota_pulsaciones", 0))
+                st.session_state["rz_nota_pulsaciones"] = total
+                if mensaje:
+                    st.toast(mensaje, icon="🧪")
+        if st.session_state.get("rz_nota_pulsaciones", 0) >= 10:
+            st.markdown(f"**{DEPARTAMENTO}**")
+            st.caption(DEPARTAMENTO_NOTA)
 
 st.divider()
 conf_export = {
     "modo_area": modo,
+    "configuracion_geografica": meta_geo,
     "centro_y_radio": {k: v for k, v in kwargs.items() if k != "limite_geojson"},
     "limite_geojson_proporcionado": bool(limite is not None),
     "k_por_riesgo": config_k,
@@ -271,7 +268,7 @@ paquete = crear_paquete(
     config=conf_export, calidad=calidad,
 )
 st.download_button("⬇️ Descargar resultados para QGIS y manifiesto (ZIP)",
-                   data=paquete, file_name="resultados_riesgos_urbanos_qgis.zip",
+                   data=paquete, file_name="riskzones_resultados_qgis.zip",
                    mime="application/zip", type="primary")
 
 
@@ -287,7 +284,7 @@ except (ImportError, ModuleNotFoundError) as _err:
     st.stop()
 
 _EXPECTED_CVRP_ARGS = {'zonas', 'empalmes', 'to_m', 'to_geo', 'epsg',
-                       'risk_bytes', 'config_k', 'forma_empalmes'}
+                       'risk_bytes', 'config_k', 'forma_empalmes', 'centro_estudio', 'contexto_geo', 'demo_clientes', 'meta_geo'}
 _ui_version = getattr(_cvrp_ui, 'VERSION_INTERFAZ_CVRP', None)
 try:
     _signature = inspect.signature(_cvrp_ui.bloque_cvrp)
@@ -295,9 +292,9 @@ try:
 except (TypeError, ValueError, AttributeError):
     _arguments = set()
 _missing = sorted(_EXPECTED_CVRP_ARGS - _arguments)
-if _ui_version != '1.3.5' or _missing:
+if _ui_version != '1.4.1' or _missing:
     st.error('Se detectó una mezcla de archivos de versiones diferentes. '
-             'Actualiza el proyecto completo desde el ZIP 1.3.5, no únicamente app.py. '
+             'Actualiza el proyecto completo desde el ZIP 1.4.1, no únicamente app.py. '
              'La función CVRP no coincide con los parámetros que envía la interfaz.')
     st.code(f'Interfaz instalada: {_ui_version or "sin versión"}\n'
             f'Parámetros faltantes: {_missing or "ninguno"}', language='text')
@@ -306,11 +303,12 @@ if _ui_version != '1.3.5' or _missing:
 try:
     _cvrp_ui.bloque_cvrp(
         zonas=zonas, empalmes=empalmes, to_m=to_m, to_geo=to_geo, epsg=epsg,
-        risk_bytes=contenido, config_k=config_k, forma_empalmes=forma_empalmes)
+        risk_bytes=contenido, config_k=config_k, forma_empalmes=forma_empalmes,
+        centro_estudio=centro_estudio, contexto_geo=contexto_geo, demo_clientes=demo_clientes, meta_geo=meta_geo)
 except TypeError as _err:
     # El detalle se conserva en los logs de Streamlit, sin imprimir ubicaciones
     # sensibles ni contenidos del Excel en la interfaz pública.
-    logging.getLogger(__name__).exception('CVRP TypeError en versión integrada 1.3.5')
+    logging.getLogger(__name__).exception('CVRP TypeError en versión integrada 1.4.1')
     st.error('El módulo CVRP produjo un TypeError interno. La compatibilidad entre '
              'archivos ya fue verificada: revisa Manage app → Logs y comparte la '
              'última línea y el marco interno del traceback para diagnosticarlo.')

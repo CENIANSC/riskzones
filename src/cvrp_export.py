@@ -100,7 +100,7 @@ def zip_cvrp(sols:dict, matrices_por_metodo:dict,clientes,to_geo,params:dict,
             'type':'FeatureCollection','features':circ_features},ensure_ascii=False).encode('utf-8'))
         z.writestr('manifiesto_cvrp.json',json.dumps({
             'fecha_utc':datetime.now(timezone.utc).isoformat(),
-            'version_app':'1.3.0','versiones_entorno':_versions(),
+            'version_app':'1.4.1','versiones_entorno':_versions(),
             'modo_experimento':params.get('mode'),
             'formulaciones':{
               'A':'c_ij = Haversine_ij * (1 + lambda * SUM secantes_elegibles_ijk); exencion por cliente dentro del circulo',

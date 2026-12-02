@@ -10,9 +10,12 @@ def test_textos_de_encabezado():
     assert 'Paquete integrado 1.3.5 ·' not in s
     assert 'st.caption(f"Versión {APP_VERSION}' not in s
 
-def test_configuracion_fija_y_construccion_de_empalmes():
+def test_configuracion_geografica_y_construccion_de_empalmes():
     s=(ROOT/'app.py').read_text()
-    assert 'modo = "Radio urbano"' in s
+    assert 'configurar_geografia(' in s
+    geo=(ROOT/'src'/'geografia_ui.py').read_text()
+    assert 'Límite municipal (GeoJSON)' in geo
+    assert 'Centro de los registros' in geo
     assert 'base_empalmes = envolventes' in s
     assert 'forma_empalmes = "Envolventes convexas"' in s
     assert '"Círculos K-Means (exploratorio)"' not in s

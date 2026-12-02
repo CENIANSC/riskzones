@@ -8,3 +8,6 @@ venv/
 .DS_Store
 *.log
 resultados_riesgos_urbanos_qgis.zip
+
+riskzones_resultados_qgis.zip
+riskzones_cvrp_experimento.zip

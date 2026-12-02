@@ -18,8 +18,10 @@ from src.cvrp_experimentos import (crear_circulos_empalmes, matriz_articulo,
 from src.cvrp_export import zip_cvrp
 from src.cvrp_viz import mapa_cvrp
 from src.red_vial_osm import descargar_red_osm
+from src.geografia import CENTRO_DEMO, nombre_red_osm, distancias_km
+from src.notas_laboratorio import mensaje_configuracion
 
-VERSION_INTERFAZ_CVRP = '1.3.5'
+VERSION_INTERFAZ_CVRP = '1.4.1'
 
 TECNICAS = ['Búsqueda local', 'Búsqueda tabú', 'Colonia de hormigas (ACO)']
 ROOT=Path(__file__).resolve().parents[1]
@@ -30,6 +32,12 @@ MODO_A='A · Reproducción metodológica (Haversine + secantes)'
 MODO_B='B · Extensión vial con QGIS (rutas por calles)'
 
 
+def _nota_al_cambiar(campo, clave):
+    mensaje = mensaje_configuracion(campo, st.session_state[clave])
+    if mensaje:
+        st.session_state['rz_nota_pendiente_'+campo] = mensaje
+
+
 def _sha_geometria(rows):
     sha=hashlib.sha256()
     for row in rows:
@@ -37,13 +45,12 @@ def _sha_geometria(rows):
     return sha.hexdigest()
 
 
-def bloque_cvrp(*, zonas, empalmes, to_m, to_geo, epsg, risk_bytes:bytes, config_k:dict, forma_empalmes:str=""):
-    st.header('CVRP experimental · dos modos y tres heurísticas')
-    st.markdown('Compara **Búsqueda local, Búsqueda tabú y Colonia de hormigas (ACO)** '
-        'con **λ = 0** y **λ mayor que cero** usando los mismos clientes, capacidades y semilla. '
-        'Todos los métodos son heurísticos; **no prueban óptimo global**.')
+def bloque_cvrp(*, zonas, empalmes, to_m, to_geo, epsg, risk_bytes:bytes, config_k:dict, forma_empalmes:str="",
+                centro_estudio=CENTRO_DEMO, contexto_geo="demo", demo_clientes=True, meta_geo=None):
+    st.header('Optimización de rutas (CVRP)')
+    st.caption('Comparación con y sin penalización; las heurísticas no garantizan el óptimo global.')
 
-    with st.expander('📘 Diferencia entre los modos A y B',expanded=True):
+    with st.expander('Modelos de costo y métricas',expanded=False):
         st.markdown(r'''
 **Modo A · reproducción metodológica:** toma cada empalme de dos o más riesgos, construye
 su círculo envolvente, calcula distancias Haversine entre depósito y clientes y comprueba
@@ -72,29 +79,35 @@ ni considerar las rutas rectas como transitables.
         c1,c2=st.columns(2)
         with c1:
             st.download_button('Descargar 25 clientes (CSV)',DEMO25.read_bytes(),
-                file_name='clientes_25_demo.csv',mime='text/csv',key='demo25')
+                file_name='riskzones_clientes_25_demo.csv',mime='text/csv',key='demo25')
         with c2:
             st.download_button('Descargar 150 clientes (Excel)',DEMO150.read_bytes(),
-                file_name='clientes_150_demo.xlsx',
+                file_name='riskzones_clientes_150_demo.xlsx',
                 mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='demo150')
         st.caption('Los registros de ejemplo son completamente simulados; no se encuentran necesariamente sobre calles.')
 
-    file=st.file_uploader('Clientes: CSV o Excel con cliente, latitud, longitud, demanda',
-        type=['csv','xlsx'],key='cvrp_clients')
+    file=st.file_uploader('Clientes (CSV o Excel)',
+        type=['csv','xlsx'],key='cvrp_clients', help='Columnas: cliente, latitud, longitud, demanda.')
     if file is not None:
         data=file.getvalue(); name=file.name
-    else:
+    elif demo_clientes:
         data=DEMO25.read_bytes(); name=DEMO25.name
-        st.caption('Se está usando el ejemplo simulado de 25 clientes.')
+        st.caption('Demostración · 25 clientes simulados de Irapuato.')
+    else:
+        st.info('Carga los clientes de tu área de estudio. No se utilizarán automáticamente los clientes simulados de Irapuato.')
+        return
     try:
         clientes=leer_clientes(data,name)
     except CVRPError as e:
         st.error(str(e));return
+    contexto_cliente = hashlib.sha256((contexto_geo+hash_archivo(data)).encode()).hexdigest()[:18]
+    if float(distancias_km(clientes, centro_estudio).max()) > 40:
+        st.warning('Hay clientes a más de 40 km del centro de estudio. Revisa que los archivos correspondan al mismo territorio.')
     c1,c2,c3,c4=st.columns(4)
     with c1:
-        dep_lat=st.number_input('Depósito · latitud',value=20.6838673,format='%.7f',key='exp_dep_lat')
+        dep_lat=st.number_input('Depósito · latitud',min_value=-80.,max_value=84.,value=float(centro_estudio[0]),format='%.7f',key='exp_dep_lat_'+contexto_cliente)
     with c2:
-        dep_lon=st.number_input('Depósito · longitud',value=-101.3526233,format='%.7f',key='exp_dep_lon')
+        dep_lon=st.number_input('Depósito · longitud',min_value=-180.,max_value=180.,value=float(centro_estudio[1]),format='%.7f',key='exp_dep_lon_'+contexto_cliente)
     with c3:
         vehiculos=int(st.number_input('Vehículos',min_value=1,max_value=35,value=5,step=1,key='exp_fleet'))
     with c4:
@@ -114,7 +127,6 @@ ni considerar las rutas rectas como transitables.
     alcance='Círculos derivados de empalmes multirriesgo'
     max_snap=250.
     if modo==MODO_B:
-        st.caption('Penalización vial mediante círculos derivados de empalmes multirriesgo.')
         fuente_vial=st.radio('Fuente de vialidades',
             ['Descargar calles REALES de OpenStreetMap (OSMnx)',
              'Cargar red vial propia (GeoJSON de QGIS)',
@@ -123,17 +135,17 @@ ni considerar las rutas rectas como transitables.
         max_snap=float(st.number_input('Distancia máxima de conexión de clientes (metros)',
              min_value=10.,max_value=1500.,value=250.,step=10.,key='exp_snap'))
         if fuente_vial.startswith('Descargar'):
-            st.markdown('**Descarga bajo demanda:** obtiene las calles para vehículos de OpenStreetMap. '
-                'No utiliza tráfico en tiempo real y requiere conexión del servidor Streamlit a Overpass.')
+            st.caption('OSM/Overpass requiere Internet. Sin tráfico en tiempo real.')
+            contexto_osm = hashlib.sha256(f'{contexto_cliente}:{dep_lat}:{dep_lon}'.encode()).hexdigest()[:18]
             c_lat,c_lon,c_radius=st.columns(3)
             with c_lat:
                 osm_lat=float(st.number_input('Centro de descarga · latitud',
-                    value=float(dep_lat),format='%.6f',key='osm_lat'))
+                    min_value=-80.,max_value=84.,value=float(dep_lat),format='%.6f',key='osm_lat_'+contexto_osm))
             with c_lon:
                 osm_lon=float(st.number_input('Centro de descarga · longitud',
-                    value=float(dep_lon),format='%.6f',key='osm_lon'))
+                    min_value=-180.,max_value=180.,value=float(dep_lon),format='%.6f',key='osm_lon_'+contexto_osm))
             with c_radius:
-                osm_radius=int(st.number_input('Radio (m) · comenzar con 2,500',
+                osm_radius=int(st.number_input('Radio de descarga (m)',
                     min_value=500,max_value=5000,value=2500,step=250,key='osm_radius'))
             request_key=(osm_lat,osm_lon,osm_radius)
             if st.button('🌐 Descargar red vial REAL de OpenStreetMap',key='osm_download'):
@@ -141,39 +153,40 @@ ni considerar las rutas rectas como transitables.
                     with st.spinner('Solicitando calles a OpenStreetMap (Overpass)…'):
                         from src.red_vial_osm import descargar_red_osm
                         road_download,road_meta=descargar_red_osm(osm_lat,osm_lon,osm_radius)
-                    st.session_state['osm_vial_v135']={'request':request_key,
+                    st.session_state['osm_vial_v140']={'request':request_key,
                         'bytes':road_download,'meta':road_meta}
                 except CVRPError as exc:
                     st.error(str(exc))
-                    st.session_state.pop('osm_vial_v135',None)
-            cached=st.session_state.get('osm_vial_v135')
+                    st.session_state.pop('osm_vial_v140',None)
+            cached=st.session_state.get('osm_vial_v140')
             if cached and cached['request']==request_key:
                 roadbytes=cached['bytes']
                 meta=cached['meta']
                 st.success(f"Red OSM lista: {meta['nodos_osmnx']:,} nodos y "
                     f"{meta['arcos_dirigidos']:,} arcos dirigidos. Fuente: OpenStreetMap.")
-                st.download_button('⬇️ Guardar red vial REAL como GeoJSON reutilizable',
-                    data=roadbytes,file_name=f'irapuato_osm_drive_{osm_radius}m.geojson',
+                st.download_button('Guardar red vial (GeoJSON)',
+                    data=roadbytes,file_name=nombre_red_osm(osm_radius),
                     mime='application/geo+json',key='osm_save')
                 st.caption('Las calles son reales según OpenStreetMap; su conectividad, '
                     'sentidos y restricciones deben verificarse antes de conclusiones operativas.')
             elif cached:
                 st.info('Cambiaste el área: descarga nuevamente la red para los parámetros actuales.')
-            else:
-                st.info('Descarga una red, o utiliza la alternativa de importación GeoJSON.')
         elif fuente_vial.startswith('Cargar'):
             roadfile=st.file_uploader('Sube GeoJSON vial de QGIS (EPSG:4326) con líneas conectadas',
                 type=['geojson','json'],key='exp_roads')
             roadbytes=roadfile.getvalue() if roadfile is not None else None
             st.caption('La red debe tener intersecciones topológicamente conectadas y atributo oneway cuando corresponda.')
         else:
+            if not demo_clientes:
+                st.warning('La red artificial incluida corresponde al ejemplo de Irapuato. Selecciona OSM o carga una red propia.')
+                return
             roadbytes=DEMO_ROADS.read_bytes()
             st.warning('Esta red es ARTIFICIAL. Úsala únicamente para pruebas de software.')
             st.download_button('Descargar red vial ARTIFICIAL',roadbytes,
-                file_name='red_vial_ARTIFICIAL_pruebas.geojson',
+                file_name='riskzones_red_vial_artificial.geojson',
                 mime='application/geo+json',key='demo_roads')
     else:
-        st.info('Modo A: solo se penalizan **círculos derivados de empalmes**. Los segmentos son rectos y la distancia es Haversine.')
+        st.caption('Distancia Haversine; los segmentos rectos no representan calles transitables.')
 
     if not circulos:
         st.warning('No se identificaron empalmes/zonas en el alcance elegido. '
@@ -182,7 +195,8 @@ ni considerar las rutas rectas como transitables.
     c1,c2=st.columns(2)
     with c1:
         lam=float(st.slider('λ · Intensidad de penalización',min_value=0.0,max_value=20.0,
-                         value=1.0,step=0.5,key='exp_lambda'))
+                         value=1.0,step=0.5,key='exp_lambda',
+                         on_change=_nota_al_cambiar,args=('lambda','exp_lambda')))
         if lam==0:
             st.warning('λ=0 hace idénticos ambos escenarios de costo. Usa λ>0 para comparar.')
         tecnicas=st.multiselect('Métodos para ambas condiciones',TECNICAS,
@@ -191,7 +205,12 @@ ni considerar las rutas rectas como transitables.
         iterations=int(st.slider('Iteraciones heurísticas',min_value=20,max_value=400,
                                 value=100,step=10,key='exp_iters'))
         seed=int(st.number_input('Semilla reproducible',min_value=0,max_value=999999,
-                                value=42,step=1,key='exp_seed'))
+                                value=42,step=1,key='exp_seed',
+                                on_change=_nota_al_cambiar,args=('semilla','exp_seed')))
+    for campo in ('lambda','semilla'):
+        mensaje = st.session_state.pop('rz_nota_pendiente_'+campo, None)
+        if mensaje:
+            st.toast(mensaje, icon='🧪')
     if not tecnicas:
         st.warning('Selecciona al menos un método.');return
     if modo==MODO_B and roadbytes is None:
@@ -203,7 +222,7 @@ ni considerar las rutas rectas como transitables.
     geometry_hash=_sha_geometria(circulos)
     signature_dict={'geometry':geometry_hash,'risk_sha':hash_archivo(risk_bytes),
        'clients_sha':hash_archivo(data),'road_sha':hash_archivo(roadbytes) if roadbytes else None,
-       'mode':modo,'scope':alcance,'forma_empalmes':forma_empalmes,'k':config_k,'epsg':epsg,'depot':[dep_lat,dep_lon],
+       'configuracion_geografica':meta_geo,'mode':modo,'scope':alcance,'forma_empalmes':forma_empalmes,'k':config_k,'epsg':epsg,'depot':[dep_lat,dep_lon],
        'vehicles':vehiculos,'capacity':cap,'lambda':lam,'techniques':tecnicas,
        'iterations':iterations,'seed':seed,'snap_m':max_snap}
     signature=hashlib.sha256(json.dumps(signature_dict,sort_keys=True,default=str).encode()).hexdigest()
@@ -253,7 +272,6 @@ ni considerar las rutas rectas como transitables.
             return
     res=st.session_state.get('cvrp_results_v13')
     if not res or res['fingerprint']!=signature:
-        st.caption('Ajusta los parámetros y ejecuta el experimento para mostrar la comparación.')
         return
 
     st.subheader('Comparación de resultados · λ=0 frente a λ configurada')
@@ -282,17 +300,14 @@ ni considerar las rutas rectas como transitables.
 
     selected=st.selectbox('Visualizar una de las soluciones calculadas',list(opts),key='exp_selected')
     sol=opts[selected]; mat=res['matrices'][selected];meta=res['meta'][selected]
-    st.markdown(f'**Mostrando:** {meta["tecnica"]} · {meta["escenario"]} · '
-        f'**λ = {meta["lambda_optimizada"]:g}** · {mat.modo}')
+    st.caption(f'λ = {meta["lambda_optimizada"]:g} · {mat.modo}')
     m=mapa_cvrp(sol,mat,clientes,to_geo,zonas=zonas,empalmes=empalmes,
                 circulos=res['circulos'])
     components.html(m.get_root().render(),height=630,scrolling=False)
     st.markdown('**Resultado por vehículo de la solución seleccionada**')
     st.dataframe(tabla_rutas(sol,clientes),hide_index=True,use_container_width=True)
-    st.download_button('⬇️ Exportar seis escenarios, rutas, círculos y manifiesto (ZIP)',
-        data=res['zip'],file_name='CVRP_dos_modos_experimento.zip',mime='application/zip',
+    st.download_button('Exportar resultados CVRP (ZIP)',
+        data=res['zip'],file_name='riskzones_cvrp_experimento.zip',mime='application/zip',
         key='exp_export')
-    st.info('Este proyecto implementa dos modelos distintos. Para reproducir los valores '
-        'publicados (p. ej. 112.81 km) son indispensables las entradas originales de 97 clientes, '
-        'las seis zonas exactas y las condiciones del solucionador del manuscrito. '
-        'Los datos de demostración no pueden reproducirlos.')
+    with st.expander('Reproducción del artículo', expanded=False):
+        st.write('Para reproducir los valores publicados se requieren los 97 clientes, las seis zonas originales y las condiciones del solucionador. Los datos simulados no reproducen el caso publicado.')

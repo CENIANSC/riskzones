@@ -20,9 +20,10 @@ from shapely.geometry import Point, shape, mapping, MultiPoint
 from shapely.ops import transform, unary_union
 from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
+from src.geografia import centro_datos
 
 SEED = 42
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.4.1"
 REQUIRED = ("latitud", "longitud", "tipo_riesgo")
 
 
@@ -104,7 +105,7 @@ def utm_epsg(lat: float, lon: float) -> int:
 
 def proyeccion(df: pd.DataFrame) -> tuple[pd.DataFrame, int, Transformer, Transformer]:
     """Convierte X=longitud, Y=latitud a UTM de la mediana espacial."""
-    ep = utm_epsg(float(df.latitud.median()), float(df.longitud.median()))
+    ep = utm_epsg(*centro_datos(df))
     to_m = Transformer.from_crs(CRS.from_epsg(4326), CRS.from_epsg(ep), always_xy=True)
     to_geo = Transformer.from_crs(CRS.from_epsg(ep), CRS.from_epsg(4326), always_xy=True)
     x, y = to_m.transform(df.longitud.to_numpy(), df.latitud.to_numpy())
@@ -129,8 +130,11 @@ def leer_limite_geojson(contenido: bytes):
             raise ValueError("El límite debe contener polígonos.")
         if not poly.is_valid:
             poly = poly.buffer(0)
-        if poly.is_empty:
-            raise ValueError("El polígono resultante está vacío.")
+        if poly.is_empty or poly.geom_type not in ("Polygon", "MultiPolygon"):
+            raise ValueError("El polígono resultante está vacío o no es poligonal.")
+        xmin, ymin, xmax, ymax = poly.bounds
+        if not (-180 <= xmin <= xmax <= 180 and -90 <= ymin <= ymax <= 90):
+            raise ValueError("El límite debe estar en coordenadas WGS84 (longitud, latitud).")
         return poly
     except (ValueError, KeyError, TypeError) as exc:
         raise DatosError(f"GeoJSON del límite no válido: {exc}") from exc
